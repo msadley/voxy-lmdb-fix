@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.msadley.voxylmdbfix.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "mixins": [
+    "LMDBConfigMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

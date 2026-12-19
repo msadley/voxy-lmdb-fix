@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "voxy-lmdb-fix",
+  "version": "1.0.0",
+  "name": "Voxy LMDB Fix",
+  "description": "Fixes and optimizes Voxy 0.2.13-alpha LMDB storage backend on Windows/Linux (proper directory open, async NOSYNC/NOMETASYNC/NOTLS, deadlock-free auto-grow, safe reopen, iteratePositions).",
+  "authors": [
+    "msadley"
+  ],
+  "license": "MIT",
+  "environment": "*",
+  "mixins": [
+    "voxy-lmdb-fix.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.14.22",
+    "voxy": "*"
+  }
+}
