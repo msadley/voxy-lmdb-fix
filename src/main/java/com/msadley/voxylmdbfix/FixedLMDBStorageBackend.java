@@ -1,6 +1,8 @@
 package com.msadley.voxylmdbfix;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import me.cortex.voxy.common.config.storage.StorageBackend;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.common.util.UnsafeUtil;
@@ -15,6 +17,10 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongConsumer;
@@ -29,19 +35,32 @@ public class FixedLMDBStorageBackend extends StorageBackend {
     private static final long REOPEN_HEADROOM = 16L * 1024L * 1024L;
     private static final int MAX_WRITE_ATTEMPTS = 32;
 
+    // Coalesced write-batching thresholds
+    private static final int BATCH_MAX_ENTRIES = 128;
+    private static final long BATCH_MAX_BYTES = 4L * 1024L * 1024L;
+    private static final long BATCH_FLUSH_INTERVAL_MS = 50L;
+    private static final byte[] DELETE_TOMBSTONE = new byte[0];
+
     // Directory mode (no MDB_NOSUBDIR): path holds data.mdb + lock.mdb
     private static final int OPEN_FLAGS = LMDB.MDB_NOSYNC | LMDB.MDB_NOMETASYNC | LMDB.MDB_NOTLS;
     // Native-endian unsigned integer keys (8-byte section positions, 4-byte ID mappings)
     private static final int DBI_FLAGS = LMDB.MDB_CREATE | LMDB.MDB_INTEGERKEY;
 
-    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
+    // Strict lock order: writeMutex -> rwLock -> pendingLock
     private final Object writeMutex = new Object();
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
+    private final Object pendingLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    private Long2ObjectOpenHashMap<byte[]> pending = new Long2ObjectOpenHashMap<>();
+    private long pendingBytes = 0L;
+    private volatile Long2ObjectOpenHashMap<byte[]> flushingSnapshot = null;
 
     private final long env;
     private final int sectionDbi;
     private final int idMappingDbi;
     private volatile long currentMapSize;
+    private final ScheduledExecutorService flusher;
 
     public FixedLMDBStorageBackend(String dirPath) {
         File dir = new File(dirPath);
@@ -54,6 +73,7 @@ public class FixedLMDBStorageBackend extends StorageBackend {
 
         long initialMapSize = computeInitialMapSize(dir);
         long createdEnv = 0L;
+        ScheduledExecutorService createdFlusher = null;
         boolean success = false;
         try {
             try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -75,16 +95,37 @@ public class FixedLMDBStorageBackend extends StorageBackend {
             int[] dbis = openDatabases(this.env);
             this.sectionDbi = dbis[0];
             this.idMappingDbi = dbis[1];
+
+            createdFlusher = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "voxy-lmdb-flusher");
+                t.setDaemon(true);
+                return t;
+            });
+            createdFlusher.scheduleWithFixedDelay(
+                    this::flushPendingSafely,
+                    BATCH_FLUSH_INTERVAL_MS,
+                    BATCH_FLUSH_INTERVAL_MS,
+                    TimeUnit.MILLISECONDS
+            );
+            this.flusher = createdFlusher;
             success = true;
 
             LOGGER.info(
-                    "[voxy-lmdb-fix] Opened LMDB storage at {} (mapSize={} MB, flags=NOSYNC|NOMETASYNC|NOTLS)",
+                    "[voxy-lmdb-fix] Opened LMDB storage at {} (mapSize={} MB, flags=NOSYNC|NOMETASYNC|NOTLS, batch={}/{}MB/{}ms)",
                     dir.getAbsolutePath(),
-                    this.currentMapSize / (1024L * 1024L)
+                    this.currentMapSize / (1024L * 1024L),
+                    BATCH_MAX_ENTRIES,
+                    BATCH_MAX_BYTES / (1024L * 1024L),
+                    BATCH_FLUSH_INTERVAL_MS
             );
         } finally {
-            if (!success && createdEnv != 0L) {
-                LMDB.mdb_env_close(createdEnv);
+            if (!success) {
+                if (createdFlusher != null) {
+                    createdFlusher.shutdownNow();
+                }
+                if (createdEnv != 0L) {
+                    LMDB.mdb_env_close(createdEnv);
+                }
             }
         }
     }
@@ -128,36 +169,148 @@ public class FixedLMDBStorageBackend extends StorageBackend {
         }
     }
 
-    private void runWriteWithRetry(String opName, WriteTxnBody body) {
-        synchronized (this.writeMutex) {
-            for (int attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
-                long mapSizeBefore;
-                int rc;
-                this.rwLock.readLock().lock();
-                try {
-                    if (this.closed.get()) {
-                        return;
-                    }
-                    mapSizeBefore = this.currentMapSize;
-                    rc = executeWriteTxn(opName, body);
-                } finally {
-                    this.rwLock.readLock().unlock();
-                }
-
-                if (rc == 0) {
-                    return;
-                }
-                if (rc == LMDB.MDB_MAP_FULL) {
-                    growMapSize(mapSizeBefore);
-                    continue;
-                }
-                checkError(rc, opName);
-            }
-            throw new IllegalStateException("[voxy-lmdb-fix] " + opName + " exceeded max resize retries (" + MAX_WRITE_ATTEMPTS + ")");
+    private void flushPendingSafely() {
+        try {
+            drainPendingBatch();
+        } catch (Throwable t) {
+            LOGGER.error("[voxy-lmdb-fix] Periodic batch flush failed", t);
         }
     }
 
-    private int executeWriteTxn(String opName, WriteTxnBody body) {
+    private void drainPendingBatch() {
+        synchronized (this.writeMutex) {
+            drainPendingBatchLocked(false);
+        }
+    }
+
+    private void drainPendingBatchLocked(boolean allowWhenClosed) {
+        Long2ObjectOpenHashMap<byte[]> batch;
+        synchronized (this.pendingLock) {
+            if (this.pending.isEmpty()) {
+                return;
+            }
+            batch = this.pending;
+            this.pending = new Long2ObjectOpenHashMap<>();
+            this.pendingBytes = 0L;
+            this.flushingSnapshot = batch;
+        }
+
+        boolean committed = false;
+        try {
+            commitBatchToLmdb(batch, allowWhenClosed);
+            committed = true;
+        } finally {
+            synchronized (this.pendingLock) {
+                if (!committed) {
+                    // Re-merge uncommitted entries beneath any newer writes so nothing is lost
+                    long restoredBytes = 0L;
+                    for (Long2ObjectMap.Entry<byte[]> entry : batch.long2ObjectEntrySet()) {
+                        long k = entry.getLongKey();
+                        if (!this.pending.containsKey(k)) {
+                            byte[] v = entry.getValue();
+                            this.pending.put(k, v);
+                            if (v != DELETE_TOMBSTONE) {
+                                restoredBytes += v.length;
+                            }
+                        }
+                    }
+                    this.pendingBytes += restoredBytes;
+                }
+                this.flushingSnapshot = null;
+            }
+        }
+    }
+
+    private void commitBatchToLmdb(Long2ObjectOpenHashMap<byte[]> batch, boolean allowWhenClosed) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        long[] sortedKeys = batch.keySet().toLongArray();
+        Arrays.sort(sortedKeys);
+
+        int maxValLen = 0;
+        for (long key : sortedKeys) {
+            byte[] val = batch.get(key);
+            if (val != DELETE_TOMBSTONE && val.length > maxValLen) {
+                maxValLen = val.length;
+            }
+        }
+
+        ByteBuffer stageBuf = maxValLen > 0 ? MemoryUtil.memAlloc(maxValLen) : null;
+        try {
+            final long stageAddr = stageBuf != null ? MemoryUtil.memAddress(stageBuf) : 0L;
+            runWriteWithRetryLocked("commitBatch(" + sortedKeys.length + ")", allowWhenClosed, (stack, txn) -> {
+                // Allocate key/MDBVal structs ONCE per txn (O(1) stack usage regardless of batch size)
+                ByteBuffer keyBuf = stack.malloc(8);
+                long keyAddr = MemoryUtil.memAddress(keyBuf);
+                MDBVal kVal = MDBVal.malloc(stack).mv_data(keyBuf);
+                MDBVal vVal = MDBVal.malloc(stack);
+
+                for (long key : sortedKeys) {
+                    MemoryUtil.memPutLong(keyAddr, key);
+                    byte[] val = batch.get(key);
+                    int rc;
+                    if (val == DELETE_TOMBSTONE) {
+                        rc = LMDB.mdb_del(txn, this.sectionDbi, kVal, null);
+                        if (rc == LMDB.MDB_NOTFOUND) {
+                            rc = 0;
+                        }
+                    } else if (val.length == 0) {
+                        vVal.mv_data(null);
+                        vVal.mv_size(0L);
+                        rc = LMDB.mdb_put(txn, this.sectionDbi, kVal, vVal, 0);
+                    } else {
+                        UnsafeUtil.memcpy(val, val.length, stageAddr);
+                        vVal.mv_data(MemoryUtil.memByteBuffer(stageAddr, val.length));
+                        rc = LMDB.mdb_put(txn, this.sectionDbi, kVal, vVal, 0);
+                    }
+                    if (rc != 0) {
+                        return rc;
+                    }
+                }
+                return 0;
+            });
+        } finally {
+            if (stageBuf != null) {
+                MemoryUtil.memFree(stageBuf);
+            }
+        }
+    }
+
+    private void runWriteWithRetryLocked(String opName, boolean allowWhenClosed, WriteTxnBody body) {
+        for (int attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+            long mapSizeBefore;
+            int rc;
+            this.rwLock.readLock().lock();
+            try {
+                if (!allowWhenClosed && this.closed.get()) {
+                    return;
+                }
+                mapSizeBefore = this.currentMapSize;
+                rc = executeWriteTxn(body);
+            } finally {
+                this.rwLock.readLock().unlock();
+            }
+
+            if (rc == 0) {
+                return;
+            }
+            if (rc == LMDB.MDB_MAP_FULL) {
+                growMapSize(mapSizeBefore, allowWhenClosed);
+                continue;
+            }
+            checkError(rc, opName);
+        }
+        throw new IllegalStateException("[voxy-lmdb-fix] " + opName + " exceeded max resize retries (" + MAX_WRITE_ATTEMPTS + ")");
+    }
+
+    private void runWriteWithRetry(String opName, WriteTxnBody body) {
+        synchronized (this.writeMutex) {
+            runWriteWithRetryLocked(opName, false, body);
+        }
+    }
+
+    private int executeWriteTxn(WriteTxnBody body) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             PointerBuffer txnPtr = stack.mallocPointer(1);
             int beginRc = LMDB.mdb_txn_begin(this.env, 0L, 0, txnPtr);
@@ -181,10 +334,10 @@ public class FixedLMDBStorageBackend extends StorageBackend {
         }
     }
 
-    private void growMapSize(long expectedOldSize) {
+    private void growMapSize(long expectedOldSize, boolean allowWhenClosed) {
         this.rwLock.writeLock().lock();
         try {
-            if (this.closed.get() || this.currentMapSize > expectedOldSize) {
+            if ((!allowWhenClosed && this.closed.get()) || this.currentMapSize > expectedOldSize) {
                 return;
             }
             long step = this.currentMapSize >= LARGE_MAP_THRESHOLD ? GROW_STEP_LARGE : GROW_STEP_SMALL;
@@ -199,6 +352,30 @@ public class FixedLMDBStorageBackend extends StorageBackend {
 
     @Override
     public MemoryBuffer getSectionData(long key, MemoryBuffer buffer) {
+        byte[] buffered;
+        synchronized (this.pendingLock) {
+            buffered = this.pending.get(key);
+            if (buffered == null) {
+                Long2ObjectOpenHashMap<byte[]> snap = this.flushingSnapshot;
+                if (snap != null) {
+                    buffered = snap.get(key);
+                }
+            }
+        }
+        if (buffered != null) {
+            if (buffered == DELETE_TOMBSTONE) {
+                return null;
+            }
+            int len = buffered.length;
+            if (len > buffer.size) {
+                throw new IllegalStateException("[voxy-lmdb-fix] Buffered value size (" + len + ") exceeds MemoryBuffer size (" + buffer.size + ")");
+            }
+            if (len > 0) {
+                UnsafeUtil.memcpy(buffered, len, buffer.address);
+            }
+            return buffer.subSize(len);
+        }
+
         this.rwLock.readLock().lock();
         try {
             if (this.closed.get()) {
@@ -246,26 +423,44 @@ public class FixedLMDBStorageBackend extends StorageBackend {
             throw new IllegalArgumentException("[voxy-lmdb-fix] Invalid section data size: " + data.size);
         }
         int len = (int) data.size;
-        runWriteWithRetry("setSectionData", (stack, txn) -> {
-            ByteBuffer keyBuf = stack.malloc(8);
-            MemoryUtil.memPutLong(MemoryUtil.memAddress(keyBuf), key);
+        byte[] copy = new byte[len];
+        if (len > 0) {
+            UnsafeUtil.memcpy(data.address, len, copy);
+        }
 
-            MDBVal kVal = MDBVal.malloc(stack).mv_data(keyBuf);
-            MDBVal vVal = MDBVal.malloc(stack).mv_data(MemoryUtil.memByteBuffer(data.address, len));
-            return LMDB.mdb_put(txn, this.sectionDbi, kVal, vVal, 0);
-        });
+        boolean shouldFlush;
+        synchronized (this.pendingLock) {
+            if (this.closed.get()) {
+                return;
+            }
+            byte[] prev = this.pending.put(key, copy);
+            if (prev != null && prev != DELETE_TOMBSTONE) {
+                this.pendingBytes -= prev.length;
+            }
+            this.pendingBytes += len;
+            shouldFlush = this.pending.size() >= BATCH_MAX_ENTRIES || this.pendingBytes >= BATCH_MAX_BYTES;
+        }
+        if (shouldFlush) {
+            drainPendingBatch();
+        }
     }
 
     @Override
     public void deleteSectionData(long key) {
-        runWriteWithRetry("deleteSectionData", (stack, txn) -> {
-            ByteBuffer keyBuf = stack.malloc(8);
-            MemoryUtil.memPutLong(MemoryUtil.memAddress(keyBuf), key);
-
-            MDBVal kVal = MDBVal.malloc(stack).mv_data(keyBuf);
-            int rc = LMDB.mdb_del(txn, this.sectionDbi, kVal, null);
-            return rc == LMDB.MDB_NOTFOUND ? 0 : rc;
-        });
+        boolean shouldFlush;
+        synchronized (this.pendingLock) {
+            if (this.closed.get()) {
+                return;
+            }
+            byte[] prev = this.pending.put(key, DELETE_TOMBSTONE);
+            if (prev != null && prev != DELETE_TOMBSTONE) {
+                this.pendingBytes -= prev.length;
+            }
+            shouldFlush = this.pending.size() >= BATCH_MAX_ENTRIES;
+        }
+        if (shouldFlush) {
+            drainPendingBatch();
+        }
     }
 
     @Override
@@ -359,6 +554,7 @@ public class FixedLMDBStorageBackend extends StorageBackend {
         if (level != -1 && (level < 0 || level > 15)) {
             throw new IllegalArgumentException("[voxy-lmdb-fix] Invalid level for iteratePositions: " + level);
         }
+        drainPendingBatch();
         this.rwLock.readLock().lock();
         try {
             if (this.closed.get()) {
@@ -413,6 +609,7 @@ public class FixedLMDBStorageBackend extends StorageBackend {
 
     @Override
     public void flush() {
+        drainPendingBatch();
         this.rwLock.readLock().lock();
         try {
             if (!this.closed.get()) {
@@ -425,12 +622,22 @@ public class FixedLMDBStorageBackend extends StorageBackend {
 
     @Override
     public void close() {
+        this.flusher.shutdown();
         synchronized (this.writeMutex) {
+            boolean alreadyClosed;
+            synchronized (this.pendingLock) {
+                alreadyClosed = !this.closed.compareAndSet(false, true);
+            }
+            if (alreadyClosed) {
+                return;
+            }
+            try {
+                drainPendingBatchLocked(true);
+            } catch (Throwable t) {
+                LOGGER.error("[voxy-lmdb-fix] Failed to flush final pending batch during close", t);
+            }
             this.rwLock.writeLock().lock();
             try {
-                if (!this.closed.compareAndSet(false, true)) {
-                    return;
-                }
                 int syncRc = LMDB.mdb_env_sync(this.env, true);
                 if (syncRc != 0) {
                     LOGGER.warn("[voxy-lmdb-fix] mdb_env_sync during close failed: {} ({})", syncRc, LMDB.mdb_strerror(syncRc));
@@ -443,6 +650,7 @@ public class FixedLMDBStorageBackend extends StorageBackend {
                 this.rwLock.writeLock().unlock();
             }
         }
+        this.flusher.shutdownNow();
     }
 
     private static void checkError(int rc, String context) {

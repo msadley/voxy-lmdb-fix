@@ -19,7 +19,7 @@ $DepsDir = Join-Path $BuildDir 'deps'
 $MainClasses = Join-Path $BuildDir 'classes\main'
 $TestClasses = Join-Path $BuildDir 'classes\test'
 $LibsDir = Join-Path $BuildDir 'libs'
-$OutJar = Join-Path $LibsDir 'voxy-lmdb-fix-1.0.0.jar'
+$OutJar = Join-Path $LibsDir 'voxy-lmdb-fix-1.1.0.jar'
 
 if (Test-Path $BuildDir) {
     Remove-Item -LiteralPath $BuildDir -Recurse -Force
